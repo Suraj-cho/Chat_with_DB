@@ -1,0 +1,372 @@
+import os
+import re
+from dotenv import load_dotenv
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnablePassthrough
+from langchain_community.utilities import SQLDatabase
+from langchain_core.output_parsers import StrOutputParser
+from langchain_groq import ChatGroq
+from langchain.memory import ConversationBufferMemory
+
+load_dotenv()
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+MODEL_NAME = "qwen/qwen3-32b"
+
+
+def _get_llm(temperature: float = 0) -> ChatGroq:
+    return ChatGroq(
+        temperature=temperature,
+        groq_api_key=GROQ_API_KEY,
+        model_name=MODEL_NAME,
+    )
+
+
+# ✅ CLEAN SQL
+def clean_sql_query(query: str) -> str:
+    query = query.strip()
+    query = re.sub(r"<think>.*?</think>", "", query, flags=re.DOTALL | re.IGNORECASE)
+    query = re.sub(r"ground\s*truth", "", query, flags=re.IGNORECASE)
+    query = re.sub(r"```sql\s*", "", query, flags=re.IGNORECASE)
+    query = re.sub(r"```\s*", "", query)
+
+    sql_keywords = ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "CREATE", "DROP", "ALTER"]
+    for keyword in sql_keywords:
+        if keyword in query.upper():
+            idx = query.upper().find(keyword)
+            query = query[idx:]
+            break
+
+    if ";" in query:
+        query = query.split(";")[0] + ";"
+
+    return query.strip()
+
+
+# ✅ PRE-PROCESS: normalise ambiguous question words before sending to LLM
+def normalise_question(question: str) -> str:
+    """
+    Map vague words like 'category', 'product', 'customer' to their exact
+    column name so the LLM never needs to guess whether to JOIN or not.
+
+    Rule: if user says 'by category' or 'per category' (no extra word like
+    'name' or 'vertical'), treat it as 'by category_id' — a column that
+    already exists in order_details, so no JOIN is needed.
+    Only keep JOIN intent when user explicitly says 'category name' / 'vertical'.
+    """
+    q = question
+
+    # "by/per category" → "by category_id"  (avoids unnecessary JOIN)
+    q = re.sub(r'\bby category\b',  'by category_id',  q, flags=re.IGNORECASE)
+    q = re.sub(r'\bper category\b', 'per category_id', q, flags=re.IGNORECASE)
+
+    # "by/per product" → "by product_id"
+    q = re.sub(r'\bby product\b',   'by product_id',   q, flags=re.IGNORECASE)
+    q = re.sub(r'\bper product\b',  'per product_id',  q, flags=re.IGNORECASE)
+
+    # "by/per customer" → "by customer_id"
+    q = re.sub(r'\bby customer\b',  'by customer_id',  q, flags=re.IGNORECASE)
+    q = re.sub(r'\bper customer\b', 'per customer_id', q, flags=re.IGNORECASE)
+
+    return q
+
+
+# ✅ SQL GENERATION CHAIN
+def get_sql_chain(db: SQLDatabase):
+
+    template = """
+You are an expert MySQL data analyst.
+
+Database Schema:
+<SCHEMA>{schema}</SCHEMA>
+
+Conversation History:
+{chat_history}
+
+TABLE RELATIONSHIPS (use ONLY when a JOIN column is explicitly needed):
+- order_details.category_id  = category.category_id
+- order_details.order_id     = orders.order_id
+- order_details.product_id   = products.product_id
+- order_details.customer_id  = customers.customer_id
+
+CRITICAL JOIN RULE:
+- "by category_id"   → GROUP BY category_id FROM order_details  (NO JOIN)
+- "by product_id"    → GROUP BY product_id  FROM order_details  (NO JOIN)
+- "by customer_id"   → GROUP BY customer_id FROM order_details  (NO JOIN)
+- "by category name" → JOIN category table, GROUP BY c.category
+- "by vertical"      → JOIN category table, GROUP BY c.vertical
+- "by product name"  → JOIN products table, GROUP BY p.product_name
+- "by customer name" → JOIN customers table, GROUP BY c.customer_name
+
+DEFAULT: When in doubt, prefer order_details columns without JOIN.
+
+Rules:
+- Return ONLY a valid MySQL query
+- No explanation, no markdown, no <think> tags
+- Use table aliases when joining: o=order_details, c=category/customers, p=products
+- Qualify all columns with alias when joining: o.amount, c.category
+
+SQL Guidelines:
+- SUM()    → totals, sales, profit, revenue, amount
+- AVG()    → averages, mean
+- COUNT()  → counts, number of
+- GROUP BY → per/by/each
+- ORDER BY DESC → highest, most, top, best
+- ORDER BY ASC  → lowest, least
+- LIMIT 1  → highest single / top 1 / which one
+
+--- EXAMPLES (memorise these exact patterns) ---
+
+Q: Total sales amount by category_id
+A: SELECT category_id, SUM(amount) AS total_sales
+   FROM order_details
+   GROUP BY category_id
+   ORDER BY total_sales DESC;
+
+Q: Which category_id generated the highest profit?
+A: SELECT category_id, SUM(profit) AS total_profit
+   FROM order_details
+   GROUP BY category_id
+   ORDER BY total_profit DESC
+   LIMIT 1;
+
+Q: Average quantity ordered per category_id
+A: SELECT category_id, AVG(quantity) AS avg_quantity
+   FROM order_details
+   GROUP BY category_id
+   ORDER BY avg_quantity DESC;
+
+Q: Total orders count per category_id
+A: SELECT category_id, COUNT(*) AS total_orders
+   FROM order_details
+   GROUP BY category_id
+   ORDER BY total_orders DESC;
+
+Q: Total sales amount by category name
+A: SELECT c.category, SUM(o.amount) AS total_sales
+   FROM order_details o
+   JOIN category c ON o.category_id = c.category_id
+   GROUP BY c.category
+   ORDER BY total_sales DESC;
+
+Q: Which category name generated the highest profit?
+A: SELECT c.category, SUM(o.profit) AS total_profit
+   FROM order_details o
+   JOIN category c ON o.category_id = c.category_id
+   GROUP BY c.category
+   ORDER BY total_profit DESC
+   LIMIT 1;
+
+Q: Average quantity ordered per category name
+A: SELECT c.category, AVG(o.quantity) AS avg_quantity
+   FROM order_details o
+   JOIN category c ON o.category_id = c.category_id
+   GROUP BY c.category
+   ORDER BY avg_quantity DESC;
+
+Q: Which vertical has the highest total sales?
+A: SELECT c.vertical, SUM(o.amount) AS total_sales
+   FROM order_details o
+   JOIN category c ON o.category_id = c.category_id
+   GROUP BY c.vertical
+   ORDER BY total_sales DESC
+   LIMIT 1;
+
+Q: Total profit by vertical
+A: SELECT c.vertical, SUM(o.profit) AS total_profit
+   FROM order_details o
+   JOIN category c ON o.category_id = c.category_id
+   GROUP BY c.vertical
+   ORDER BY total_profit DESC;
+
+Q: Top 5 customers by total revenue
+A: SELECT c.customer_name, SUM(o.amount) AS total_revenue
+   FROM order_details o
+   JOIN customers c ON o.customer_id = c.customer_id
+   GROUP BY c.customer_name
+   ORDER BY total_revenue DESC
+   LIMIT 5;
+
+--- END EXAMPLES ---
+
+Question: {question}
+
+SQL Query:
+"""
+
+    prompt = ChatPromptTemplate.from_template(template)
+    llm = _get_llm()
+
+    def get_schema(_):
+        return db.get_table_info()
+
+    return (
+        RunnablePassthrough.assign(schema=get_schema)
+        | prompt
+        | llm
+        | StrOutputParser()
+    )
+
+
+# ✅ FALLBACK CHAIN — retries with simpler query when first one fails
+def get_fallback_chain(db: SQLDatabase):
+    template = """
+You are an expert MySQL data analyst.
+
+The previous SQL query failed or returned no data.
+
+Database Schema:
+<SCHEMA>{schema}</SCHEMA>
+
+Previous failed query:
+{failed_query}
+
+Error:
+{error}
+
+Write a CORRECTED simpler query:
+- Use ONLY columns and tables that exist in the schema above
+- If JOIN failed, try without JOIN using only order_details columns
+- Replace any wrong column name with the correct one from schema
+- Return ONLY valid MySQL. No markdown. No explanation. No <think> tags.
+
+Question: {question}
+
+SQL Query:
+"""
+    prompt = ChatPromptTemplate.from_template(template)
+    llm = _get_llm()
+
+    def get_schema(_):
+        return db.get_table_info()
+
+    return (
+        RunnablePassthrough.assign(schema=get_schema)
+        | prompt
+        | llm
+        | StrOutputParser()
+    )
+
+
+# Global chat buffer memory
+CHAT_BUFFER = {}
+
+
+# ✅ MAIN FUNCTION
+def get_response(user_query: str, db: SQLDatabase, chat_history: list, session_id: str = "default") -> str:
+
+    if session_id not in CHAT_BUFFER:
+        CHAT_BUFFER[session_id] = ConversationBufferMemory(return_messages=True)
+
+    memory = CHAT_BUFFER[session_id]
+
+    for msg in chat_history:
+        memory.save_context(
+            {"input": msg.get("question", "")},
+            {"output": msg.get("response", "")}
+        )
+
+    # ✅ Normalise question BEFORE sending to LLM
+    normalised_query = normalise_question(user_query)
+
+    sql_chain = get_sql_chain(db)
+
+    # 🔹 STEP 1: RUN QUERY with automatic fallback
+    def run_query_with_fallback(vars):
+        raw_query = vars["query"]
+        cleaned_query = clean_sql_query(raw_query)
+
+        try:
+            result = db.run(cleaned_query)
+            if result and str(result).strip() != "":
+                return cleaned_query, result
+            error_msg = "Query returned no data"
+        except Exception as e:
+            error_msg = str(e)
+
+        # 🔁 FALLBACK
+        try:
+            fallback_chain = get_fallback_chain(db)
+            fallback_raw = fallback_chain.invoke({
+                "question": normalised_query,
+                "failed_query": cleaned_query,
+                "error": error_msg,
+            })
+            fallback_query = clean_sql_query(fallback_raw)
+            fallback_result = db.run(fallback_query)
+
+            if fallback_result and str(fallback_result).strip() != "":
+                return fallback_query, fallback_result
+
+            return fallback_query, "NO_DATA"
+
+        except Exception as e2:
+            return cleaned_query, f"Error: {error_msg} | Fallback failed: {str(e2)}"
+
+    # 🔹 STEP 2: RESPONSE FORMATTING PROMPT
+    response_template = """
+You are a strict data assistant.
+
+RULES:
+- Give ONLY the final answer
+- No explanation
+- Keep output short
+- If SQL Result = NO_DATA → return: No data found
+
+User Question: {question}
+
+SQL Query: {query}
+
+SQL Result: {response}
+
+SPECIAL RULES:
+- If user asks to see SQL → include it
+- If multiple rows → show as markdown table
+
+OUTPUT FORMAT:
+
+SQL:
+<query>
+
+| col1 | col2 |
+|------|------|
+| val1 | val2 |
+
+Your Answer:
+"""
+
+    prompt = ChatPromptTemplate.from_template(response_template)
+    llm = _get_llm()
+
+    # 🔹 STEP 3: PROCESS
+    def process(vars):
+        query = vars["query"]
+        final_query, result = run_query_with_fallback({
+            "query": query,
+            "question": normalised_query,
+        })
+        return {
+            "question": vars["question"],
+            "query": final_query,
+            "response": result,
+        }
+
+    chain = (
+        RunnablePassthrough.assign(query=sql_chain)
+        | process
+        | prompt
+        | llm
+        | StrOutputParser()
+    )
+
+    # 🔹 EXECUTE — use normalised question for SQL generation
+    result = chain.invoke({
+        "question": normalised_query,
+        "chat_history": chat_history,
+    })
+
+    result = re.sub(r"<think>.*?</think>", "", result, flags=re.DOTALL | re.IGNORECASE)
+    result = re.sub(r"ground\s*truth", "", result, flags=re.DOTALL)
+    result = result.strip()
+
+    return result

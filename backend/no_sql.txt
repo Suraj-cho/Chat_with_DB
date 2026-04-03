@@ -1,0 +1,310 @@
+import os
+import json
+import re
+from typing import Any
+
+from pymongo import MongoClient
+from bson import json_util
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_groq import ChatGroq
+from dotenv import load_dotenv
+
+load_dotenv()
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+MODEL_NAME = "qwen/qwen3-32b"
+
+
+# ---------------------------------------------------------------------------
+# MongoDB helper
+# ---------------------------------------------------------------------------
+
+class MongoDB:
+    def __init__(self, uri: str, db_name: str) -> None:
+        self.client = MongoClient(uri)
+        self.db = self.client[db_name]
+
+    def get_collections(self) -> list[str]:
+        return [c for c in self.db.list_collection_names() if not c.startswith("system.")]
+
+    def get_schema_hint(self, collection: str, sample_size: int = 2) -> list:
+        return list(self.db[collection].find({}, {"_id": 0}).limit(sample_size))
+
+    def run_find(self, collection: str, query: dict, limit: int = 50) -> list:
+        return list(self.db[collection].find(query).limit(limit))
+
+    def run_aggregate(self, collection: str, pipeline: list) -> list:
+        return list(self.db[collection].aggregate(pipeline))
+
+
+# ---------------------------------------------------------------------------
+# LLM
+# ---------------------------------------------------------------------------
+
+def _get_llm() -> ChatGroq:
+    return ChatGroq(
+        temperature=0,
+        groq_api_key=GROQ_API_KEY,
+        model_name=MODEL_NAME,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Keyword-based query type detection (runs BEFORE LLM)
+# ---------------------------------------------------------------------------
+
+AGGREGATE_KEYWORDS = [
+    "count", "total", "sum", "average", "avg", "group", "group by",
+    "per city", "per department", "per category", "per role", "per status",
+    "how many", "minimum", "maximum", "min", "max", "breakdown",
+]
+
+def _detect_query_type(user_query: str) -> str:
+    """Detect if query needs aggregation based on keywords — never trust LLM for this."""
+    q = user_query.lower()
+    for kw in AGGREGATE_KEYWORDS:
+        if kw in q:
+            return "aggregate"
+    return "find"
+
+
+# ---------------------------------------------------------------------------
+# Collection detection (pure string matching, no LLM)
+# ---------------------------------------------------------------------------
+
+def _detect_collection(user_query: str, collections: list[str]) -> str:
+    query_lower = user_query.lower()
+    for col in sorted(collections, key=len, reverse=True):
+        if col.lower() in query_lower:
+            return col
+    for col in sorted(collections, key=len, reverse=True):
+        col_lower = col.lower()
+        for variant in [col_lower, col_lower.rstrip("s"), col_lower.rstrip("es")]:
+            if variant and variant in query_lower:
+                return col
+    return collections[0]
+
+
+# ---------------------------------------------------------------------------
+# Prompt — LLM only generates the query body, type is pre-decided
+# ---------------------------------------------------------------------------
+
+FIND_TEMPLATE = """You are a MongoDB expert.
+
+Collection: {collection}
+Sample documents:
+{samples}
+
+Generate a MongoDB FIND filter for this request.
+Return ONLY a valid JSON object (the filter dict). No explanation, no markdown, no <think> tags.
+
+Examples:
+Request: "age > 20"          → {{"age": {{"$gt": 20}}}}
+Request: "city is Mumbai"    → {{"city": "Mumbai"}}
+Request: "show all"          → {{}}
+
+Request: "{question}"
+JSON filter:"""
+
+AGGREGATE_TEMPLATE = """You are a MongoDB expert.
+
+Collection: {collection}
+Sample documents:
+{samples}
+
+Generate a MongoDB AGGREGATION PIPELINE for this request.
+Return ONLY a valid JSON array (the pipeline stages). No explanation, no markdown, no <think> tags.
+
+Examples:
+Request: "count by city"
+[{{"$group": {{"_id": "$city", "count": {{"$sum": 1}}}}}}]
+
+Request: "count users by city"
+[{{"$group": {{"_id": "$city", "count": {{"$sum": 1}}}}}}]
+
+Request: "average age by department"
+[{{"$group": {{"_id": "$department", "avg_age": {{"$avg": "$age"}}}}}}]
+
+Request: "total sales by category"
+[{{"$group": {{"_id": "$category", "total": {{"$sum": "$sales"}}}}}}]
+
+Request: "{question}"
+JSON pipeline:"""
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _extract_llm_text(ai_message) -> str:
+    content = ai_message.content
+    if isinstance(content, list):
+        return " ".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+        )
+    return str(content)
+
+
+def _strip_think_tags(text: str) -> str:
+    return re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+
+
+def _clean_llm_output(text: str) -> str:
+    text = _strip_think_tags(text)
+    text = re.sub(r"```(?:json)?", "", text).strip().rstrip("`")
+    return text
+
+
+def _parse_dict(text: str) -> dict:
+    text = _clean_llm_output(text)
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    match = re.search(r"\{[\s\S]*\}", text)
+    if match:
+        try:
+            return json.loads(match.group())
+        except Exception:
+            pass
+    return {}
+
+
+def _parse_list(text: str) -> list:
+    text = _clean_llm_output(text)
+    try:
+        result = json.loads(text)
+        if isinstance(result, list):
+            return result
+    except Exception:
+        pass
+    match = re.search(r"\[[\s\S]*\]", text)
+    if match:
+        try:
+            result = json.loads(match.group())
+            if isinstance(result, list):
+                return result
+        except Exception:
+            pass
+    return []
+
+
+def _serialize_results(results: list) -> str:
+    return json_util.dumps(results, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Build human-readable summary answer
+# ---------------------------------------------------------------------------
+
+def _build_summary(user_query: str, query_type: str, results: list, collection: str) -> str:
+    """Generate a plain-English one-line answer from the results."""
+    if not results:
+        return "No results found."
+
+    q = user_query.lower()
+
+    if query_type == "aggregate":
+        # Count/group result — format as list
+        lines = []
+        for row in results:
+            _id = row.get("_id", "Unknown")
+            # find the value key (anything that isn't _id)
+            val_key = next((k for k in row if k != "_id"), None)
+            val = row.get(val_key, "") if val_key else ""
+            lines.append(f"  {_id}: {val}")
+        label = val_key if val_key else "value"
+        return f"Result ({label} per group):\n" + "\n".join(lines)
+
+    # find query — just show count and a note
+    if any(k in q for k in ["show", "list", "get", "find", "fetch"]):
+        return f"Found {len(results)} document(s) in '{collection}'."
+
+    return f"Found {len(results)} matching document(s)."
+
+
+# ---------------------------------------------------------------------------
+# Main agent function
+# ---------------------------------------------------------------------------
+
+def get_nosql_response(
+    user_query: str,
+    mongodb: MongoDB,
+    chat_history: list | None = None,
+    session_id: str = "default",
+) -> str:
+    """
+    Two-step agent:
+      - Collection: detected from query string (no LLM)
+      - Query type: detected from keywords (no LLM)
+      - Query body: generated by LLM for the specific type
+    Always returns a plain string.
+    """
+
+    # 1. Collections
+    collections = mongodb.get_collections()
+    if not collections:
+        return "No collections found in the database."
+
+    # 2. Detect collection and query type — NO LLM
+    collection_name = _detect_collection(user_query, collections)
+    query_type = _detect_query_type(user_query)
+
+    # 3. Sample docs for context
+    try:
+        samples = mongodb.get_schema_hint(collection_name)
+    except Exception:
+        samples = []
+    samples_text = json.dumps(samples, indent=2, default=str)
+
+    # 4. LLM generates ONLY the query body
+    llm = _get_llm()
+
+    if query_type == "aggregate":
+        template = AGGREGATE_TEMPLATE
+    else:
+        template = FIND_TEMPLATE
+
+    prompt = ChatPromptTemplate.from_template(template)
+
+    try:
+        formatted_prompt = prompt.invoke({
+            "collection": collection_name,
+            "samples": samples_text,
+            "question": user_query,
+        })
+        ai_message = llm.invoke(formatted_prompt)
+        raw_output = _extract_llm_text(ai_message)
+    except Exception as exc:
+        return f"LLM Error: {exc}"
+
+    # 5. Parse query body
+    if query_type == "aggregate":
+        query = _parse_list(raw_output)
+        query_display = json.dumps(query, indent=2, default=str)
+        query_label = "Aggregation Pipeline"
+    else:
+        query = _parse_dict(raw_output)
+        query_display = json.dumps(query, indent=2, default=str)
+        query_label = "Filter"
+
+    # 6. Execute
+    try:
+        if query_type == "aggregate":
+            results = mongodb.run_aggregate(collection_name, query)
+        else:
+            results = mongodb.run_find(collection_name, query)
+    except Exception as exc:
+        return f"MongoDB Error: {exc}"
+
+    # 7. Format output
+    result_text = _serialize_results(results) if results else "No documents matched."
+    summary = _build_summary(user_query, query_type, results, collection_name)
+
+    return (
+        f"Generated Query:\n"
+        f"  db.{collection_name}.{'aggregate' if query_type == 'aggregate' else 'find'}({query_display})\n\n"
+        f"Raw Results:\n{result_text}\n\n"
+        f"Answer: {summary}"
+    )

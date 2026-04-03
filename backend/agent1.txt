@@ -1,0 +1,172 @@
+import os
+import re
+from dotenv import load_dotenv
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnablePassthrough
+from langchain_community.utilities import SQLDatabase
+from langchain_core.output_parsers import StrOutputParser
+from langchain_groq import ChatGroq
+
+load_dotenv()
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+MODEL_NAME = "qwen/qwen3-32b"
+
+
+def _get_llm(temperature: float = 0) -> ChatGroq:
+    return ChatGroq(
+        temperature=temperature,
+        groq_api_key=GROQ_API_KEY,
+        model_name=MODEL_NAME,
+    )
+
+
+# ✅ CLEAN SQL
+def clean_sql_query(query: str) -> str:
+    query = query.strip()
+
+    query = re.sub(r"<think>.*?</think>", "", query, flags=re.DOTALL | re.IGNORECASE)
+    query = re.sub(r"```sql\s*", "", query, flags=re.IGNORECASE)
+    query = re.sub(r"```\s*", "", query)
+
+    sql_keywords = ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "CREATE", "DROP", "ALTER"]
+
+    for keyword in sql_keywords:
+        if keyword in query.upper():
+            idx = query.upper().find(keyword)
+            query = query[idx:]
+            break
+
+    if ";" in query:
+        query = query.split(";")[0] + ";"
+
+    return query.strip()
+
+
+# ✅ SQL GENERATION CHAIN
+def get_sql_chain(db: SQLDatabase):
+
+    template = """
+You are a data analyst.
+
+<SCHEMA>{schema}</SCHEMA>
+
+Conversation History:
+{chat_history}
+
+IMPORTANT:
+- Write ONLY SQL query
+- No explanation
+- No extra text
+
+Question: {question}
+
+SQL Query:
+"""
+
+    prompt = ChatPromptTemplate.from_template(template)
+    llm = _get_llm()
+
+    def get_schema(_):
+        return db.get_table_info()
+
+    return (
+        RunnablePassthrough.assign(schema=get_schema)
+        | prompt
+        | llm
+        | StrOutputParser()
+    )
+
+
+# ✅ MAIN FUNCTION
+def get_response(user_query: str, db: SQLDatabase, chat_history: list) -> str:
+
+    sql_chain = get_sql_chain(db)
+
+    # 🔹 STEP 1: RUN QUERY SAFELY
+    def run_query(vars):
+        raw_query = vars["query"]
+        cleaned_query = clean_sql_query(raw_query)
+
+        try:
+            result = db.run(cleaned_query)
+
+            # ✅ Handle empty result
+            if not result or str(result).strip() == "":
+                return cleaned_query, "NO_DATA"
+
+            return cleaned_query, result
+
+        except Exception as e:
+            return cleaned_query, f"Error: {str(e)}"
+
+    # 🔹 STEP 2: STRICT RESPONSE PROMPT
+    template = """
+You are a strict data assistant.
+
+RULES:
+- Give ONLY final answer
+- No explanation
+- Keep output short
+
+STRICT RULE:
+If SQL Result = NO_DATA → return:
+No data found
+
+User Question: {question}
+
+SQL Query: {query}
+
+SQL Result: {response}
+
+SPECIAL RULES:
+- If user asks SQL → include SQL
+- If multiple rows → show table
+
+OUTPUT FORMAT:
+
+SQL:
+<query>
+
+| col1 | col2 |
+|------|------|
+| val1 | val2 |
+
+Your Answer:
+"""
+
+    prompt = ChatPromptTemplate.from_template(template)
+    llm = _get_llm()
+
+    # 🔹 STEP 3: PROCESS
+    def process(vars):
+        query = vars["query"]
+        cleaned_query, result = run_query({"query": query})
+
+        return {
+            "question": vars["question"],
+            "query": cleaned_query,
+            "response": result,
+        }
+
+    chain = (
+        RunnablePassthrough.assign(query=sql_chain)
+        | process
+        | prompt
+        | llm
+        | StrOutputParser()
+    )
+
+    # 🔹 EXECUTE
+    result = chain.invoke(
+        {
+            "question": user_query,
+            "chat_history": chat_history,
+        }
+    )
+
+    # ✅ CLEAN OUTPUT
+    result = re.sub(r"<think>.*?</think>", "", result, flags=re.DOTALL)
+    result = result.strip()
+
+    return result
